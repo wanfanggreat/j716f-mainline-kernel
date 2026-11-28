@@ -1126,7 +1126,7 @@ static int core_get_v4(struct venus_core *core)
 	if (legacy_binding)
 		return 0;
 
-	ret = devm_pm_opp_set_clkname(dev, "core");
+	ret = devm_pm_opp_set_clkname(dev, res->opp_clk ? res->opp_clk : "core");
 	if (ret)
 		return ret;
 

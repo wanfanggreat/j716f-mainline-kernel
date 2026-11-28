@@ -1040,6 +1040,7 @@ static const struct venus_resources sm8250_res = {
 	.vcodec_pmdomains_num = 2,
 	.opp_pmdomain = (const char *[]) { "mx", "mmcx" },
 	.opp_pmdomain_num = 2,
+	.opp_clk = "vcodec0_core",
 	.vcodec_num = 1,
 	.max_load = 7833600,
 	.hfi_version = HFI_VERSION_6XX,
