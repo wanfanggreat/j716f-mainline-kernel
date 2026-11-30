@@ -672,11 +672,10 @@
  * The front IR S5K4H7 (csiphy1) is deliberately absent: it never completes
  * its chip-ID read and a sensor node that does not probe blocks the CAMSS
  * async notifier, which would take the working cameras down with it.
+ *
+ * CAMCC is enabled by default in sm8250.dtsi; only CAMSS and the two CCI
+ * instances need an explicit status here.
  */
-&camcc {
-	status = "okay";
-};
-
 &camss {
 	vdda-phy-supply = <&vreg_l5a_0p88>;
 	vdda-pll-supply = <&vreg_l9a_1p2>;
@@ -735,9 +734,8 @@
 
 		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
 
-		pinctrl-names = "default", "suspend";
+		pinctrl-names = "default";
 		pinctrl-0 = <&cam_mclk0_active &cam_rear_reset_active>;
-		pinctrl-1 = <&cam_rear_reset_suspend>;
 
 		avdd-supply = <&vreg_l5f_2p8>;
 		dvdd-supply = <&vreg_l1f_1p2>;
@@ -774,9 +772,8 @@
 
 		reset-gpios = <&tlmm 78 GPIO_ACTIVE_LOW>;
 
-		pinctrl-names = "default", "suspend";
+		pinctrl-names = "default";
 		pinctrl-0 = <&cam_mclk2_active &cam_front_reset_active>;
-		pinctrl-1 = <&cam_front_reset_suspend>;
 
 		avdd-supply = <&vreg_l6f_2p8>;
 		dvdd-supply = <&vreg_l3f_1p2>;
@@ -811,9 +808,8 @@
 
 		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
 
-		pinctrl-names = "default", "suspend";
+		pinctrl-names = "default";
 		pinctrl-0 = <&cam_mclk3_active &cam_rear2_reset_active>;
-		pinctrl-1 = <&cam_rear2_reset_suspend>;
 
 		avdd-supply = <&vreg_l6f_2p8>;
 		dvdd-supply = <&vreg_l2f_1p2>;
@@ -1242,13 +1238,6 @@
 		bias-disable;
 	};
 
-	cam_rear_reset_suspend: cam-rear-reset-suspend-state {
-		pins = "gpio93";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-down;
-	};
-
 	cam_front_reset_active: cam-front-reset-active-state {
 		pins = "gpio78";
 		function = "gpio";
@@ -1256,25 +1245,11 @@
 		bias-disable;
 	};
 
-	cam_front_reset_suspend: cam-front-reset-suspend-state {
-		pins = "gpio78";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-down;
-	};
-
 	cam_rear2_reset_active: cam-rear2-reset-active-state {
 		pins = "gpio109";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
-	};
-
-	cam_rear2_reset_suspend: cam-rear2-reset-suspend-state {
-		pins = "gpio109";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-down;
 	};
 
 	mcu_default: mcu-default-state {
