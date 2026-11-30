@@ -60,6 +60,24 @@
 			linux,can-disable;
 			wakeup-source;
 		};
+
+		/*
+		 * ROHM BU52053NVX magnetic-cover hall sensor on TLMM gpio121,
+		 * active low.  The vendor SLPI registry entry
+		 * bu52053nvx_0_platform reports its DRI IRQ on chip pin 121
+		 * (irq_is_chip_pin = 1), so the cover state can be read
+		 * directly instead of through the SSC hall sensor class,
+		 * which libssc does not expose.
+		 */
+		hall-sensor {
+			label = "Hall Effect Sensor";
+			gpios = <&tlmm 121 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <60>;
+			wakeup-source;
+			linux,can-disable;
+		};
 	};
 
 	reserved-memory {
