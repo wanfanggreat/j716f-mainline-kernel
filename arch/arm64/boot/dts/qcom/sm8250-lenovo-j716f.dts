@@ -8,6 +8,7 @@
 #include <dt-bindings/arm/qcom,ids.h>
 #include <dt-bindings/clock/qcom,camcc-sm8250.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/gpio-keys.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
@@ -60,6 +61,25 @@
 			debounce-interval = <15>;
 			linux,can-disable;
 			wakeup-source;
+		};
+
+		/*
+		 * ROHM BU52053NVX magnetic-cover hall sensor on TLMM gpio121,
+		 * active low.  The vendor SLPI registry entry
+		 * bu52053nvx_0_platform reports its DRI IRQ on chip pin 121
+		 * (irq_is_chip_pin = 1), so the cover state can be read
+		 * directly instead of through the SSC hall sensor class,
+		 * which libssc does not expose.
+		 */
+		switch-lid {
+			label = "Hall Effect Sensor";
+			gpios = <&tlmm 121 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <60>;
+			wakeup-source;
+			wakeup-event-action = <EV_ACT_DEASSERTED>;
+			linux,can-disable;
 		};
 	};
 
@@ -1042,11 +1062,18 @@
 		compatible = "hid-over-i2c";
 		reg = <0x61>;
 
+		/*
+		 * The I2C core turns wakeup-source into device wakeup plus a
+		 * wake IRQ, and i2c-hid then keeps the controller powered
+		 * across suspend instead of power-cycling it.
+		 */
+		wakeup-source;
+
 		vdd-supply = <&vreg_l16a_3p3>;
 		vddl-supply = <&vreg_l8c_1p8>;
 
 		pinctrl-names = "default";
-		pinctrl-0 = <&mcu_default>;
+		pinctrl-0 = <&mcu_default>, <&mcu_pwr_default>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <11 IRQ_TYPE_LEVEL_LOW>;
@@ -1283,8 +1310,22 @@
 		bias-disable;
 	};
 
+	/*
+	 * GPIO 11 and GPIO 14 are the two I2C-HID interrupt lines.  Both are
+	 * open-drain on the accessory side, so the SoC has to provide the
+	 * pull-up.  They used to share one bias-disable group with gpio25,
+	 * which left the IRQ lines floating: the keyboard IRQ fired
+	 * thousands of times per second and real key events were lost.
+	 */
 	mcu_default: mcu-default-state {
-		pins = "gpio11", "gpio14", "gpio25";
+		pins = "gpio11", "gpio14";
+		function = "gpio";
+		bias-pull-up;
+	};
+
+	/* Keyboard MCU power line: plain GPIO, no bias. */
+	mcu_pwr_default: mcu-pwr-default-state {
+		pins = "gpio25";
 		function = "gpio";
 		bias-disable;
 	};
