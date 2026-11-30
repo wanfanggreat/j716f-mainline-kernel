@@ -17,6 +17,12 @@
  * commit 59a38b00bbcad352ae6ea0db3163268551f17a5f), reduced to the pad
  * operation signatures of this kernel. The reference file records no author
  * or copyright holder; none is claimed here either.
+ *
+ * Historical source of the register sequence: the reference tree's 6.15
+ * driver says the full-resolution table was taken verbatim from the mainline
+ * V4L2 driver for this sensor (drivers/media/i2c/s5k4h7yx.c by Luca Weiss,
+ * msm8953-mainline). The 7.4 tree only says it is retained from the reference
+ * R3 driver; the attribution is recorded here so it is not lost.
  */
 
 #include <linux/clk.h>
@@ -56,7 +62,15 @@
 /* Link frequency for the 4-lane mode used by the vendor tables. */
 #define S5K4H7_LINK_FREQ_480MHZ		480000000ULL
 
-/* Four-lane RAW10 throughput at the configured CSI-2 link frequency. */
+/*
+ * Four-lane RAW10 throughput at the configured CSI-2 link frequency.
+ *
+ * This inherits the reference driver's assumption and has not been measured
+ * on the device: 480 MHz x 2 x 4 / 10 gives 384 Mpixel/s, while the reference
+ * reports roughly 24 fps at full resolution. The real PLL/link timing, the
+ * resulting frame rate and whether CAMSS accepts the requested clock still
+ * have to be verified on hardware.
+ */
 static u64 s5k4h7_link_freq_to_pixel_rate(u64 f)
 {
 	f *= 2 * 4;	/* DDR * 4 data lanes */
