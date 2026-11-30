@@ -1222,11 +1222,7 @@ static int gc5035_probe(struct i2c_client *client)
 				     "failed to get clock\n");
 
 	freq = clk_get_rate(gc5035->xclk);
-	/*
-	 * J716F: the vendor runs this sensor's MCLK at 24 MHz, not the 19.2 MHz
-	 * the driver assumes. Accept either so the clock can be tested.
-	 */
-	if (freq != GC5035_XCLK_FREQ && freq != 24000000)
+	if (freq != GC5035_XCLK_FREQ)
 		return dev_err_probe(dev, -EINVAL,
 				     "external clock %lu Hz not supported\n",
 				     freq);
