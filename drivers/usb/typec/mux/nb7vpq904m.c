@@ -298,6 +298,17 @@ static int nb7vpq904m_set_mode(struct nb7vpq904m *nb7,
 static int nb7vpq904m_mux_set(struct typec_mux_dev *mux,
 			      struct typec_mux_state *state)
 {
+	/*
+	 * Modal states without an alternate mode are accessory modes
+	 * (TYPEC_MODE_AUDIO/TYPEC_MODE_DEBUG) or the USB2/USB3/USB4
+	 * values.  This redriver does not handle them: report
+	 * -EOPNOTSUPP so typec_mux_set() keeps running the other muxes
+	 * (FSA4480 for the analog headset) instead of aborting attach
+	 * with -EINVAL.
+	 */
+	if (state->mode >= TYPEC_STATE_MODAL && !state->alt)
+		return -EOPNOTSUPP;
+
 	return nb7vpq904m_set_mode(typec_mux_get_drvdata(mux), state);
 }
 
@@ -464,6 +475,11 @@ static int nb7vpq904m_probe(struct i2c_client *client)
 		goto err_disable_gpio;
 	}
 
+	/*
+	 * Optional mux.  The J716F reference only reaches 480 Mbps, so the
+	 * need for the mode switch on this board still awaits USB3 device
+	 * verification; keep it conditional on the DT property.
+	 */
 	if (device_property_read_bool(dev, "mode-switch")) {
 		mux_desc.drvdata = nb7;
 		mux_desc.fwnode = dev->fwnode;
