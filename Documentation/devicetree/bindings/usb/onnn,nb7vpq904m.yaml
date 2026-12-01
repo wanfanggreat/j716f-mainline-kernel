@@ -21,6 +21,7 @@ properties:
     description: power supply (1.8V)
 
   enable-gpios: true
+  mode-switch: true
   orientation-switch: true
   retimer-switch: true
 

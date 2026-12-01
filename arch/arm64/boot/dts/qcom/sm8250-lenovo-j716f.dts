@@ -6,7 +6,9 @@
 /dts-v1/;
 
 #include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/clock/qcom,camcc-sm8250.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/gpio-keys.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
@@ -59,6 +61,25 @@
 			debounce-interval = <15>;
 			linux,can-disable;
 			wakeup-source;
+		};
+
+		/*
+		 * ROHM BU52053NVX magnetic-cover hall sensor on TLMM gpio121,
+		 * active low.  The vendor SLPI registry entry
+		 * bu52053nvx_0_platform reports its DRI IRQ on chip pin 121
+		 * (irq_is_chip_pin = 1), so the cover state can be read
+		 * directly instead of through the SSC hall sensor class,
+		 * which libssc does not expose.
+		 */
+		switch-lid {
+			label = "Hall Effect Sensor";
+			gpios = <&tlmm 121 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <60>;
+			wakeup-source;
+			wakeup-event-action = <EV_ACT_DEASSERTED>;
+			linux,can-disable;
 		};
 	};
 
@@ -664,6 +685,171 @@
 	};
 };
 
+/*
+ * Cameras: three RGB modules.  The wiring comes from the vendor DT and the
+ * camx sensor modules: rear main OV13B10 on csiphy0 (4 lanes), front RGB
+ * S5K4H7 on csiphy2 (4 lanes) and rear secondary GC5035 on csiphy3 (2 lanes).
+ * The front IR S5K4H7 (csiphy1) is deliberately absent: it never completes
+ * its chip-ID read and a sensor node that does not probe blocks the CAMSS
+ * async notifier, which would take the working cameras down with it.
+ *
+ * CAMCC is enabled by default in sm8250.dtsi; only CAMSS and the two CCI
+ * instances need an explicit status here.
+ */
+&camss {
+	vdda-phy-supply = <&vreg_l5a_0p88>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* csiphy0, 4 lanes: OV13B10 rear main */
+		port@0 {
+			reg = <0>;
+
+			camss_csiphy0_in: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&ov13b10_ep>;
+			};
+		};
+
+		/* csiphy2, 4 lanes: S5K4H7 front RGB */
+		port@2 {
+			reg = <2>;
+
+			camss_csiphy2_in: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&s5k4h7_ep>;
+			};
+		};
+
+		/* csiphy3, 2 lanes: GC5035 rear secondary */
+		port@3 {
+			reg = <3>;
+
+			camss_csiphy3_in: endpoint {
+				data-lanes = <0 1>;
+				remote-endpoint = <&gc5035_ep>;
+			};
+		};
+	};
+};
+
+&cci0 {
+	status = "okay";
+};
+
+/*
+ * Rear main: OmniVision OV13B10 on CCI master 0, slave 0x36, csiphy0.
+ * MCLK0 is gpio94 and RESET is gpio93.  Vendor rails: VANA 2.8 V,
+ * VDIG 1.2 V, VIO 1.8 V; all three have to be up before the sensor
+ * answers on I2C.
+ */
+&cci0_i2c0 {
+	ov13b10: camera@36 {
+		compatible = "ovti,ov13b10";
+		reg = <0x36>;
+
+		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk0_active &cam_rear_reset_active>;
+
+		avdd-supply = <&vreg_l5f_2p8>;
+		dvdd-supply = <&vreg_l1f_1p2>;
+		dovdd-supply = <&vreg_l7f_1p8>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		clock-frequency = <19200000>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		port {
+			ov13b10_ep: endpoint {
+				link-frequencies = /bits/ 64 <560000000>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&camss_csiphy0_in>;
+			};
+		};
+	};
+};
+
+&cci1 {
+	status = "okay";
+};
+
+/*
+ * Front RGB: Samsung S5K4H7 on CCI master 0, slave 0x10, csiphy2.
+ * MCLK2 is gpio96 and RESET is gpio78.  Vendor rails: VANA 2.8 V,
+ * VDIG 1.2 V, VIO 1.8 V.
+ */
+&cci1_i2c0 {
+	s5k4h7: camera@10 {
+		compatible = "samsung,s5k4h7";
+		reg = <0x10>;
+
+		reset-gpios = <&tlmm 78 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk2_active &cam_front_reset_active>;
+
+		avdd-supply = <&vreg_l6f_2p8>;
+		dvdd-supply = <&vreg_l3f_1p2>;
+		dovdd-supply = <&vreg_l7f_1p8>;
+
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		clock-frequency = <19200000>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		port {
+			s5k4h7_ep: endpoint {
+				link-frequencies = /bits/ 64 <480000000>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&camss_csiphy2_in>;
+			};
+		};
+	};
+};
+
+/*
+ * Rear secondary: GalaxyCore GC5035 on CCI master 1, slave 0x3f, csiphy3.
+ * MCLK3 is gpio97 and RESET is gpio109.  The sensor module's I2C address is
+ * stored as 0x39 (7-bit) in the vendor camx module; the working node uses
+ * 0x3f and has to be confirmed on the device.  Vendor rails: VANA 2.8 V,
+ * VDIG 1.2 V, VIO 1.8 V.
+ */
+&cci1_i2c1 {
+	gc5035: camera@3f {
+		compatible = "galaxycore,gc5035";
+		reg = <0x3f>;
+
+		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk3_active &cam_rear2_reset_active>;
+
+		avdd-supply = <&vreg_l6f_2p8>;
+		dvdd-supply = <&vreg_l2f_1p2>;
+		dovdd-supply = <&vreg_l7f_1p8>;
+
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		clock-frequency = <19200000>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		port {
+			gc5035_ep: endpoint {
+				link-frequencies = /bits/ 64 <422400000>;
+				data-lanes = <1 2>;
+				remote-endpoint = <&camss_csiphy3_in>;
+			};
+		};
+	};
+};
+
 &cdsp {
 	firmware-name = "qcom/sm8250/LENOVO/J716F/cdsp.mbn";
 	status = "okay";
@@ -727,7 +913,38 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
-	/* onsemi NB7VPQ904M USB redriver @ 19 */
+	typec-mux@19 {
+		compatible = "onnn,nb7vpq904m";
+		reg = <0x19>;
+
+		vcc-supply = <&vreg_l16a_3p3>;
+
+		mode-switch;
+		orientation-switch;
+		retimer-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				redriver_ss_connector: endpoint {
+					remote-endpoint = <&pm8150b_ss_in>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				redriver_ss_phy: endpoint {
+					remote-endpoint = <&usb_1_qmpphy_out>;
+					data-lanes = <0 1 2 3>;
+				};
+			};
+		};
+	};
 
 	/*
 	 * Four CS35L41 speaker amplifiers.  All share reset gpio 131 and
@@ -845,11 +1062,18 @@
 		compatible = "hid-over-i2c";
 		reg = <0x61>;
 
+		/*
+		 * The I2C core turns wakeup-source into device wakeup plus a
+		 * wake IRQ, and i2c-hid then keeps the controller powered
+		 * across suspend instead of power-cycling it.
+		 */
+		wakeup-source;
+
 		vdd-supply = <&vreg_l16a_3p3>;
 		vddl-supply = <&vreg_l8c_1p8>;
 
 		pinctrl-names = "default";
-		pinctrl-0 = <&mcu_default>;
+		pinctrl-0 = <&mcu_default>, <&mcu_pwr_default>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <11 IRQ_TYPE_LEVEL_LOW>;
@@ -1044,8 +1268,64 @@
 		bias-pull-up;
 	};
 
+	cam_mclk0_active: cam-mclk0-active-state {
+		pins = "gpio94";
+		function = "cam_mclk";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cam_mclk2_active: cam-mclk2-active-state {
+		pins = "gpio96";
+		function = "cam_mclk";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cam_mclk3_active: cam-mclk3-active-state {
+		pins = "gpio97";
+		function = "cam_mclk";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cam_rear_reset_active: cam-rear-reset-active-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_reset_active: cam-front-reset-active-state {
+		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_rear2_reset_active: cam-rear2-reset-active-state {
+		pins = "gpio109";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/*
+	 * GPIO 11 and GPIO 14 are the two I2C-HID interrupt lines.  Both are
+	 * open-drain on the accessory side, so the SoC has to provide the
+	 * pull-up.  They used to share one bias-disable group with gpio25,
+	 * which left the IRQ lines floating: the keyboard IRQ fired
+	 * thousands of times per second and real key events were lost.
+	 */
 	mcu_default: mcu-default-state {
-		pins = "gpio11", "gpio14", "gpio25";
+		pins = "gpio11", "gpio14";
+		function = "gpio";
+		bias-pull-up;
+	};
+
+	/* Keyboard MCU power line: plain GPIO, no bias. */
+	mcu_pwr_default: mcu-pwr-default-state {
+		pins = "gpio25";
 		function = "gpio";
 		bias-disable;
 	};
@@ -1296,7 +1576,7 @@
 };
 
 &usb_1_qmpphy_out {
-	remote-endpoint = <&pm8150b_ss_in>;
+	remote-endpoint = <&redriver_ss_phy>;
 };
 
 &usb_1_qmpphy_usb_ss_in {
@@ -1355,7 +1635,7 @@
 				reg = <1>;
 
 				pm8150b_ss_in: endpoint {
-					remote-endpoint = <&usb_1_qmpphy_out>;
+					remote-endpoint = <&redriver_ss_connector>;
 				};
 			};
 
