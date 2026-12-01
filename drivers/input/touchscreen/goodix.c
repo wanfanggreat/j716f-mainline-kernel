@@ -46,6 +46,11 @@
 #define GOODIX_GT738X_CONTACT_SIZE	8
 #define GOODIX_GT738X_PEN_SIZE		12
 #define GOODIX_GT738X_PEN_FLAG		BIT(5)
+#define GOODIX_GT738X_PEN_KEY_STYLUS    BIT(4)
+#define GOODIX_GT738X_PEN_KEY_STYLUS2   BIT(5)
+#define GOODIX_GT738X_PEN_MAX_PRESSURE  4096
+#define GOODIX_GT738X_PEN_MAX_TILT      90
+#define GOODIX_GT738X_PEN_TILT_DIV      100
 #define GOODIX_GT738X_TOUCH_EVENT	BIT(7)
 #define GOODIX_GT738X_INITIAL_READ	\
 	(GOODIX_GT738X_HEADER_SIZE + GOODIX_GT738X_PEN_SIZE + 2)
@@ -64,6 +69,16 @@
 struct goodix_chip_id {
 	const char *id;
 	const struct goodix_chip_data *data;
+};
+
+struct goodix_gt738x_pen {
+	bool present;
+	u16 x;
+	u16 y;
+	u16 pressure;
+	s16 tilt_x;
+	s16 tilt_y;
+	u8 keys;    /* Raw footer byte: the pen buttons are in the high nibble. */
 };
 
 static int goodix_check_cfg_8(struct goodix_ts_data *ts,
@@ -352,7 +367,18 @@ static int goodix_create_pen_input(struct goodix_ts_data *ts)
 	 */
 	input_abs_set_res(input, ABS_X, 10);
 	input_abs_set_res(input, ABS_Y, 10);
-	input_set_abs_params(input, ABS_PRESSURE, 0, 255, 0, 0);
+	if (ts->gt738x_mode) {
+		input_set_abs_params(input, ABS_PRESSURE, 0,
+				     GOODIX_GT738X_PEN_MAX_PRESSURE, 0, 0);
+		input_set_abs_params(input, ABS_TILT_X,
+				     -GOODIX_GT738X_PEN_MAX_TILT,
+				     GOODIX_GT738X_PEN_MAX_TILT, 0, 0);
+		input_set_abs_params(input, ABS_TILT_Y,
+				     -GOODIX_GT738X_PEN_MAX_TILT,
+				     GOODIX_GT738X_PEN_MAX_TILT, 0, 0);
+	} else {
+		input_set_abs_params(input, ABS_PRESSURE, 0, 255, 0, 0);
+	}
 
 	input_set_capability(input, EV_KEY, BTN_TOUCH);
 	input_set_capability(input, EV_KEY, BTN_TOOL_PEN);
@@ -370,6 +396,82 @@ static int goodix_create_pen_input(struct goodix_ts_data *ts)
 
 	ts->input_pen = input;
 	return 0;
+}
+
+static void goodix_gt738x_parse_pen(const u8 *buf, unsigned int touch_num,
+				    struct goodix_gt738x_pen *pen)
+{
+	const u8 *record = &buf[1 + GOODIX_GT738X_CONTACT_SIZE *
+				(touch_num - 1)];
+
+	/*
+	 * The 2026-12-02 J716F capture (04-pen-diag-raw/gate-decision.txt)
+	 * confirmed the single-byte header (bit7 ready, bit5 pen, low
+	 * nibble count), the 12-byte pen record at 1+8*(n-1), and that
+	 * count includes the pen (H-M76-1 confirmed; H-M76-2 falsified;
+	 * no n=0 pen frames).
+	 * Field encoding follows the public GT738x driver: X/Y/pressure
+	 * are little-endian 16-bit values, the two tilt components are
+	 * signed 16-bit values in 0.01 degree units, and the byte after
+	 * the record carries the pen buttons in its high nibble.
+	 */
+	pen->x = get_unaligned_le16(&record[1]);
+	pen->y = get_unaligned_le16(&record[3]);
+	pen->pressure = get_unaligned_le16(&record[5]);
+	pen->tilt_x = (s16)get_unaligned_le16(&record[7]);
+	pen->tilt_y = (s16)get_unaligned_le16(&record[9]);
+	pen->keys = record[GOODIX_GT738X_PEN_SIZE];
+}
+
+static void goodix_gt738x_report_pen(struct goodix_ts_data *ts,
+				     const struct goodix_gt738x_pen *pen)
+{
+	struct input_dev *input = ts->input_pen;
+	int error;
+
+	if (!ts->pen_input_registered) {
+		error = input_register_device(input);
+		ts->pen_input_registered = (error == 0) ? 1 : error;
+	}
+	if (ts->pen_input_registered < 0) {
+		dev_warn_ratelimited(&ts->client->dev,
+				     "GT738x pen input registration failed: %d\n",
+				     ts->pen_input_registered);
+		return;
+	}
+
+	touchscreen_report_pos(input, &ts->prop, pen->x, pen->y, false);
+	input_report_abs(input, ABS_PRESSURE, pen->pressure);
+	input_report_abs(input, ABS_TILT_X,
+			 pen->tilt_x / GOODIX_GT738X_PEN_TILT_DIV);
+	input_report_abs(input, ABS_TILT_Y,
+			 pen->tilt_y / GOODIX_GT738X_PEN_TILT_DIV);
+	input_report_key(input, BTN_TOOL_PEN, 1);
+	input_report_key(input, BTN_TOUCH, pen->pressure > 0);
+	input_report_key(input, BTN_STYLUS,
+			 pen->keys & GOODIX_GT738X_PEN_KEY_STYLUS);
+	input_report_key(input, BTN_STYLUS2,
+			 pen->keys & GOODIX_GT738X_PEN_KEY_STYLUS2);
+	input_sync(input);
+
+	ts->gt738x_pen_active = true;
+}
+
+static void goodix_gt738x_report_pen_up(struct goodix_ts_data *ts)
+{
+	struct input_dev *input = ts->input_pen;
+
+	if (!ts->gt738x_pen_active)
+		return;
+
+	input_report_abs(input, ABS_PRESSURE, 0);
+	input_report_key(input, BTN_TOOL_PEN, 0);
+	input_report_key(input, BTN_TOUCH, 0);
+	input_report_key(input, BTN_STYLUS, 0);
+	input_report_key(input, BTN_STYLUS2, 0);
+	input_sync(input);
+
+	ts->gt738x_pen_active = false;
 }
 
 static void goodix_ts_report_pen_down(struct goodix_ts_data *ts, u8 *data)
@@ -496,22 +598,26 @@ static void goodix_ts_report_key(struct goodix_ts_data *ts, u8 *data)
  * the input events to the user space.
  */
 /*
- * The Goodix GT738x report protocol is distinct from GT9xx. The public
- * Goodix GT738x driver reads the event header and contact records at 0x824E:
- * one event byte, one count/flags byte, 8 bytes per finger, then an 8-bit
- * checksum. The first 16 bytes are read up front to cover the optional pen
- * record; additional finger records are fetched only when needed.
+ * The Goodix GT738x report protocol is distinct from GT9xx and is read
+ * from 0x824E. Non-J716F parts use a two-byte header and 8-byte finger
+ * records. J716F uses one status byte (bit7 ready, bit5 pen, low nibble
+ * count): pen frames carry a 12-byte last record and are selected by
+ * bit5, with the pen-layout checksum as the only validation. A failed
+ * pen checksum is dropped, never retried as a finger frame.
  *
- * Convert those records to the GT9xx-shaped buffer consumed by this driver's
- * existing input reporter. Returns the finger count, or a negative errno.
+ * Convert finger records to the GT9xx-shaped buffer consumed by this
+ * driver's existing input reporter. Returns the finger count, or a
+ * negative errno.
  */
-static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data)
+static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data,
+				     struct goodix_gt738x_pen *pen)
 {
 	u8 buf[GOODIX_GT738X_INITIAL_READ +
 	       GOODIX_GT738X_CONTACT_SIZE * (GOODIX_MAX_CONTACTS - 1)] = {};
 	u8 checksum = 0;
 	bool present[GOODIX_MAX_CONTACTS] = {};
-	int report_len, touch_num, finger_num, i, j, slot;
+	int touch_len;
+	int touch_num, finger_num, i, j, slot;
 	int header_size = ts->gt738x_j716f_mode ? 1 : GOODIX_GT738X_HEADER_SIZE;
 	int error;
 
@@ -562,24 +668,72 @@ static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data)
 	 * records below release their slots as well.
 	 */
 
-	/* J716F has one status byte, followed by LE finger records and footer. */
-	report_len = header_size +
-		     GOODIX_GT738X_CONTACT_SIZE + 2;
-	if (touch_num > 1)
-		report_len += GOODIX_GT738X_CONTACT_SIZE * (touch_num - 1);
-	if (report_len > GOODIX_GT738X_INITIAL_READ) {
+	if (!ts->gt738x_trace_ids_initialized) {
+		memset(ts->gt738x_trace_ids, 0xff,
+		       sizeof(ts->gt738x_trace_ids));
+		ts->gt738x_trace_ids_initialized = true;
+	}
+
+	if (ts->gt738x_j716f_mode && (buf[0] & GOODIX_GT738X_PEN_FLAG)) {
+		int pen_len;
+
+		if (!touch_num) {
+			dev_warn_ratelimited(&ts->client->dev,
+					     "GT738x pen flag with count 0, dropped\n");
+			return -EBADMSG;
+		}
+		pen_len = header_size +
+			  GOODIX_GT738X_CONTACT_SIZE * (touch_num - 1) +
+			  GOODIX_GT738X_PEN_SIZE + 2;
+		if (pen_len > GOODIX_GT738X_INITIAL_READ) {
+			error = goodix_i2c_read(ts->client,
+						GOODIX_GT738X_COOR_ADDR +
+							GOODIX_GT738X_INITIAL_READ,
+						&buf[GOODIX_GT738X_INITIAL_READ],
+						pen_len - GOODIX_GT738X_INITIAL_READ);
+			if (error)
+				return error;
+		}
+		for (i = 0; i < pen_len; i++)
+			checksum += buf[i];
+		if (checksum) {
+			dev_warn_ratelimited(&ts->client->dev,
+					     "GT738x pen checksum error %02x, count %d\n",
+					     checksum, touch_num);
+			return -EBADMSG;
+		}
+		goodix_gt738x_parse_pen(buf, touch_num, pen);
+		pen->present = true;
+		/*
+		 * Count includes the pen and the pen record occupies the
+		 * last slot; same-frame finger records are not tracked.
+		 * Release every slot that was down, then start from an
+		 * empty trace-ID table.
+		 */
+		ts->gt738x_released_slots = 0;
+		for (slot = 0; slot < ts->max_touch_num; slot++) {
+			if (ts->gt738x_trace_ids[slot] != 0xffff)
+				ts->gt738x_released_slots |= BIT(slot);
+			ts->gt738x_trace_ids[slot] = 0xffff;
+		}
+		return 0;
+	}
+
+	/* J716F bit5=0: one status byte, LE finger records and footer. */
+	touch_len = header_size + GOODIX_GT738X_CONTACT_SIZE * touch_num + 2;
+	if (touch_len > GOODIX_GT738X_INITIAL_READ) {
 		error = goodix_i2c_read(ts->client,
 					GOODIX_GT738X_COOR_ADDR +
 						GOODIX_GT738X_INITIAL_READ,
 					&buf[GOODIX_GT738X_INITIAL_READ],
-					report_len - GOODIX_GT738X_INITIAL_READ);
+					touch_len - GOODIX_GT738X_INITIAL_READ);
 		if (error)
 			return error;
 	}
 	if (touch_num)
-		for (i = 0; i < report_len - !ts->gt738x_j716f_mode; i++)
+		for (i = 0; i < touch_len - !ts->gt738x_j716f_mode; i++)
 			checksum += buf[i];
-	/* J716F finger frames include the status byte in their checksum. */
+
 	if (checksum) {
 		dev_warn_ratelimited(&ts->client->dev,
 				     "GT738x checksum error %02x, count %d\n",
@@ -590,11 +744,6 @@ static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data)
 	/* Count only active finger records; width-zero records release slots. */
 	finger_num = 0;
 
-	if (!ts->gt738x_trace_ids_initialized) {
-		memset(ts->gt738x_trace_ids, 0xff,
-		       sizeof(ts->gt738x_trace_ids));
-		ts->gt738x_trace_ids_initialized = true;
-	}
 	/*
 	 * The J716F record starts at byte 1. Its first byte is stable during a
 	 * contact; byte 2 is X low, not a changing trace ID. Map the full byte
@@ -676,12 +825,13 @@ static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data)
 static void goodix_process_events(struct goodix_ts_data *ts)
 {
 	u8  point_data[2 + GOODIX_MAX_CONTACT_SIZE * GOODIX_MAX_CONTACTS];
+	struct goodix_gt738x_pen pen = {};
 	int touch_num;
 	int i;
 
 	memset(point_data, 0, sizeof(point_data));
 	if (ts->gt738x_mode)
-		touch_num = goodix_gt738x_read_report(ts, point_data);
+		touch_num = goodix_gt738x_read_report(ts, point_data, &pen);
 	else
 		touch_num = goodix_ts_read_input_report(ts, point_data);
 	if (touch_num < 0) {
@@ -690,6 +840,25 @@ static void goodix_process_events(struct goodix_ts_data *ts)
 			dev_warn_ratelimited(&ts->client->dev,
 					     "GT738x report read failed: %d\n",
 					     touch_num);
+		return;
+	}
+
+	if (ts->gt738x_mode && pen.present) {
+		/*
+		 * The pen takes over the panel: release every finger slot and sync
+		 * the touch device before reporting the pen. Userspace must not see
+		 * a finger still down when the pen appears.
+		 */
+		for (i = 0; i < ts->max_touch_num; i++)
+			if (ts->gt738x_released_slots & BIT(i)) {
+				input_mt_slot(ts->input_dev, i);
+				input_mt_report_slot_state(ts->input_dev,
+							   MT_TOOL_FINGER, false);
+			}
+		goodix_ts_release_keys(ts);
+		input_mt_sync_frame(ts->input_dev);
+		input_sync(ts->input_dev);
+		goodix_gt738x_report_pen(ts, &pen);
 		return;
 	}
 
@@ -702,8 +871,14 @@ static void goodix_process_events(struct goodix_ts_data *ts)
 							   MT_TOOL_FINGER, false);
 			}
 
-	/* The pen being down is always reported as a single touch */
-	if (touch_num == 1 && (point_data[1] & 0x80)) {
+	if (ts->gt738x_mode) {
+		/*
+		 * GT738x pens have no dedicated release report: the next non-pen
+		 * frame means the pen left the report window.
+		 */
+		goodix_gt738x_report_pen_up(ts);
+	} else if (touch_num == 1 && (point_data[1] & 0x80)) {
+		/* The pen being down is always reported as a single touch */
 		goodix_ts_report_pen_down(ts, point_data);
 		goodix_ts_release_keys(ts);
 		goto sync; /* Release any previously registered touches */
