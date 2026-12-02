@@ -11,6 +11,8 @@
  */
 
 
+#define DEBUG
+
 #include <linux/kernel.h>
 #include <linux/dmi.h>
 #include <linux/firmware.h>
@@ -609,6 +611,19 @@ static void goodix_ts_report_key(struct goodix_ts_data *ts, u8 *data)
  * driver's existing input reporter. Returns the finger count, or a
  * negative errno.
  */
+static void goodix_gt738x_dump_raw(struct goodix_ts_data *ts,
+				   const u8 *buf, int len)
+{
+	int off;
+
+	for (off = 0; off < len; off += 32) {
+		int chunk = min(len - off, 32);
+
+		dev_dbg(&ts->client->dev, "GT738x raw[%d..%d]=%*ph\n",
+			off, off + chunk - 1, chunk, buf + off);
+	}
+}
+
 static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data,
 				     struct goodix_gt738x_pen *pen)
 {
@@ -617,6 +632,7 @@ static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data,
 	u8 checksum = 0;
 	bool present[GOODIX_MAX_CONTACTS] = {};
 	int touch_len;
+	int dump_len;
 	int touch_num, finger_num, i, j, slot;
 	int header_size = ts->gt738x_j716f_mode ? 1 : GOODIX_GT738X_HEADER_SIZE;
 	int error;
@@ -633,6 +649,13 @@ static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data,
 				buf, GOODIX_GT738X_INITIAL_READ);
 	if (error)
 		return error;
+
+	dev_dbg(&ts->client->dev,
+		"GT738x initial len=%d header=%02x n=%u bit7=%u bit5=%u\n",
+		GOODIX_GT738X_INITIAL_READ, buf[0], buf[0] & 0x0f,
+		!!(buf[0] & GOODIX_GT738X_TOUCH_EVENT),
+		!!(buf[0] & GOODIX_GT738X_PEN_FLAG));
+	goodix_gt738x_dump_raw(ts, buf, GOODIX_GT738X_INITIAL_READ);
 
 	if (!(buf[0] & GOODIX_GT738X_TOUCH_EVENT)) {
 		/*
@@ -696,6 +719,18 @@ static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data,
 		}
 		for (i = 0; i < pen_len; i++)
 			checksum += buf[i];
+		dev_dbg(&ts->client->dev,
+			"GT738x layout=pen read=%d dump=%d touch_len=0 pen_len=%d\n",
+			pen_len, pen_len, pen_len);
+		dev_dbg(&ts->client->dev,
+			"GT738x n=%u finger_sum=00 pen_sum=%d\n",
+			touch_num, checksum);
+		dev_dbg(&ts->client->dev,
+			"GT738x pen_id_bit7=%u pen_byte11=%u\n",
+			!!(buf[1 + GOODIX_GT738X_CONTACT_SIZE *
+				(touch_num - 1)] & 0x80),
+			buf[1 + GOODIX_GT738X_CONTACT_SIZE * (touch_num - 1) + 11]);
+		goodix_gt738x_dump_raw(ts, buf, pen_len);
 		if (checksum) {
 			dev_warn_ratelimited(&ts->client->dev,
 					     "GT738x pen checksum error %02x, count %d\n",
@@ -733,6 +768,30 @@ static int goodix_gt738x_read_report(struct goodix_ts_data *ts, u8 *point_data,
 	if (touch_num)
 		for (i = 0; i < touch_len - !ts->gt738x_j716f_mode; i++)
 			checksum += buf[i];
+
+	if (touch_num) {
+		dump_len = max(touch_len, GOODIX_GT738X_INITIAL_READ);
+		dev_dbg(&ts->client->dev,
+			"GT738x layout=finger read=%d dump=%d touch_len=%d pen_len=0\n",
+			dump_len, dump_len, touch_len);
+		dev_dbg(&ts->client->dev,
+			"GT738x n=%u finger_sum=%02x pen_sum=-1\n",
+			touch_num, checksum);
+		dev_dbg(&ts->client->dev,
+			"GT738x pen_id_bit7=%u pen_byte11=-1\n",
+			!!(buf[1 + GOODIX_GT738X_CONTACT_SIZE *
+				(touch_num - 1)] & 0x80));
+		goodix_gt738x_dump_raw(ts, buf, dump_len);
+	} else {
+		dev_dbg(&ts->client->dev,
+			"GT738x layout=finger read=16 dump=%d touch_len=%d pen_len=0\n",
+			touch_len, touch_len);
+		dev_dbg(&ts->client->dev,
+			"GT738x n=0 finger_sum=00 pen_sum=-1\n");
+		dev_dbg(&ts->client->dev,
+			"GT738x pen_id_bit7=0 pen_byte11=-1\n");
+		goodix_gt738x_dump_raw(ts, buf, touch_len);
+	}
 
 	if (checksum) {
 		dev_warn_ratelimited(&ts->client->dev,
