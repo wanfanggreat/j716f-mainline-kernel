@@ -1578,6 +1578,8 @@
 	vdda-phy-supply = <&vreg_l18a_0p9>;
 	vdda-pll-supply = <&vreg_l9a_1p2>;
 
+	mode-switch;
+
 	status = "okay";
 };
 
@@ -1632,6 +1634,14 @@
 				       PDO_FIXED_DUAL_ROLE |
 				       PDO_FIXED_USB_COMM |
 				       PDO_FIXED_DATA_SWAP)>;
+
+		/* DFP_D receptacle, 4-lane DP-only pin assignments C/E; HBR3 not advertised */
+		altmodes {
+			displayport {
+				svid = /bits/ 16 <0xff01>;
+				vdo = <0x00001442>;
+			};
+		};
 
 		ports {
 			#address-cells = <1>;
