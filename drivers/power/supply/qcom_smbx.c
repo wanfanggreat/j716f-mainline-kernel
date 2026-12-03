@@ -156,6 +156,12 @@ enum smb_generation {
 #define USBIN_ADAPTER_ALLOW_OVERRIDE_9V			0x02
 #define USBIN_ADAPTER_ALLOW_OVERRIDE_12V		0x04
 
+/* SMB5 DCDC switching frequency, programmed together with the PD window. */
+#define DCDC_FSW_SEL					0x150
+#define DCDC_FSW_SEL_5V					0x0f
+#define DCDC_FSW_SEL_9V					0x08
+#define DCDC_FSW_SEL_12V				0x07
+
 #define TYPE_C_STATUS_1					0x30B
 #define UFP_TYPEC_MASK					GENMASK(7, 5)
 #define UFP_TYPEC_RDSTD_BIT				BIT(7)
@@ -430,7 +436,10 @@ struct smb_match_data;
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
  * @psy_nb:		Notifier for TCPM source power supply changes
+ * @vbus_lock:		Serializes the PD window/FSW updates between the
+ *			notifier and the probe-time sync
  * @vbus_allow:		Last USBIN adapter allow override written
+ * @fsw_sel:		Last DCDC_FSW_SEL value written
  */
 struct smb_chip {
 	struct device *dev;
@@ -456,7 +465,9 @@ struct smb_chip {
 	struct power_supply *chg_psy;
 
 	struct notifier_block psy_nb;
+	struct mutex vbus_lock;	/* protects the PD window and FSW cache */
 	u8 vbus_allow;
+	u8 fsw_sel;
 };
 
 struct smb_match_data {
@@ -1393,76 +1404,174 @@ static void smb_unreg_psy_notifier(void *data)
 }
 
 /*
+ * tcpm-source-psy reports whether a contract is active through
+ * POWER_SUPPLY_PROP_ONLINE (0 offline, 1 fixed, 2 PPS, 3 SPR AVS).
+ * ONLINE == 1 is also returned for a non-PD VBUS, so USB_TYPE is consulted
+ * to tell a fixed PD contract from SDP/DCP/Type-C.  USB_TYPE may still name
+ * PPS/AVS capabilities while a fixed PDO is in effect.
+ */
+#define TCPM_PSY_ONLINE_OFFLINE		0
+#define TCPM_PSY_ONLINE_FIXED		1
+#define TCPM_PSY_ONLINE_PPS		2
+#define TCPM_PSY_ONLINE_SPR_AVS		3
+
+/*
  * Without a PD contract override the SMB5 keeps its autonomous USBIN window,
  * which is 5 V only and flags OV/PAUSE when the source raises VBUS to 9 V.
  * The vendor driver follows the negotiated TCPM voltage with a one-hot write
- * to USBIN_ADAPTER_ALLOW_OVERRIDE.  Keep that board requirement local until
- * the upstream PD -> charger linkage exists.
+ * to USBIN_ADAPTER_ALLOW_OVERRIDE and a matching DCDC switching frequency.
+ * Keep that board requirement local until the upstream PD -> charger linkage
+ * exists.
  */
+static void smb_apply_tcpm_contract(struct smb_chip *chip, struct power_supply *psy)
+{
+	union power_supply_propval val;
+	u8 old_allow, old_fsw;
+	u8 allow = USBIN_ADAPTER_ALLOW_OVERRIDE_NONE;
+	u8 fsw;
+	bool changed = false;
+	int uv = 0;
+	int rc;
+
+	mutex_lock(&chip->vbus_lock);
+
+	old_allow = chip->vbus_allow;
+	old_fsw = chip->fsw_sel;
+	fsw = chip->fsw_sel;
+
+	rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
+	if (rc < 0)
+		goto out_unlock;
+
+	if (val.intval == TCPM_PSY_ONLINE_FIXED) {
+		rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE,
+					       &val);
+		if (rc < 0)
+			goto out_unlock;
+
+		/*
+		 * A non-PD VBUS (SDP/DCP/Type-C) is also ONLINE == 1 but does
+		 * not have a negotiated voltage window: keep 0x1344 at 0x00
+		 * and leave 0x1150 alone.
+		 */
+		if (val.intval == POWER_SUPPLY_USB_TYPE_PD ||
+		    val.intval == POWER_SUPPLY_USB_TYPE_PD_DRP ||
+		    val.intval == POWER_SUPPLY_USB_TYPE_PD_PPS ||
+		    val.intval == POWER_SUPPLY_USB_TYPE_PD_SPR_AVS ||
+		    val.intval == POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS) {
+			rc = power_supply_get_property(psy,
+						       POWER_SUPPLY_PROP_VOLTAGE_NOW,
+						       &val);
+			if (rc < 0)
+				goto out_unlock;
+
+			uv = val.intval;
+			if (uv <= 5500000) {
+				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_5V;
+				fsw = DCDC_FSW_SEL_5V;
+			} else if (uv <= 9500000) {
+				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_9V;
+				fsw = DCDC_FSW_SEL_9V;
+			} else {
+				/*
+				 * The vendor driver programs 0x1344 = 0x04
+				 * with 0x1150 = 0x07 for 12 V.  There is no
+				 * verified 12 V contract on this board: the
+				 * charger advertises a 12 V PDO but it has
+				 * not been exercised on hardware.
+				 */
+				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_12V;
+				fsw = DCDC_FSW_SEL_12V;
+				if (uv > 12500000)
+					dev_warn_once(chip->dev,
+						      "PD contract %d mV above the 12 V sink PDO\n",
+						      uv / 1000);
+			}
+		}
+	} else if (val.intval == TCPM_PSY_ONLINE_PPS ||
+		   val.intval == TCPM_PSY_ONLINE_SPR_AVS) {
+		/*
+		 * A continuous contract needs the CONTINUOUS adapter allowance
+		 * and the AICL continuous threshold, which this bridge does not
+		 * implement.  The board sink PDOs have no PPS/APDO, so this
+		 * should be unreachable.
+		 */
+		dev_info_once(chip->dev,
+			      "PD PPS/AVS contract not implemented, keeping the current USBIN window\n");
+		goto out_unlock;
+	}
+	/* TCPM_PSY_ONLINE_OFFLINE keeps the override at 0x00 and FSW untouched. */
+
+	/*
+	 * Only a fixed contract programs the DCDC switching frequency; the
+	 * non-PD path keeps the firmware value.
+	 */
+	if (fsw != old_fsw) {
+		rc = regmap_write(chip->regmap, chip->base + DCDC_FSW_SEL, fsw);
+		if (rc < 0) {
+			dev_warn(chip->dev,
+				 "could not set DCDC FSW %#04x: %d\n", fsw, rc);
+			goto out_unlock;
+		}
+		chip->fsw_sel = fsw;
+		changed = true;
+	}
+
+	if (allow != old_allow) {
+		rc = regmap_write(chip->regmap,
+				  chip->base + USBIN_ADAPTER_ALLOW_OVERRIDE,
+				  allow);
+		if (rc < 0) {
+			dev_warn(chip->dev,
+				 "could not set USBIN adapter allow override %#04x: %d\n",
+				 allow, rc);
+			goto out_unlock;
+		}
+		chip->vbus_allow = allow;
+		changed = true;
+	}
+
+	if (changed) {
+		dev_info(chip->dev,
+			 "%s: allow %#04x -> %#04x, FSW %#04x -> %#04x\n",
+			 psy->desc->name, old_allow, chip->vbus_allow, old_fsw,
+			 chip->fsw_sel);
+		if (uv)
+			dev_info(chip->dev, "PD contract %d mV\n", uv / 1000);
+	}
+
+out_unlock:
+	mutex_unlock(&chip->vbus_lock);
+}
+
+static bool smb_is_tcpm_source_psy(struct power_supply *psy)
+{
+	return psy->desc->type == POWER_SUPPLY_TYPE_USB &&
+	       !strncmp(psy->desc->name, "tcpm-source-psy",
+			sizeof("tcpm-source-psy") - 1);
+}
+
+static int smb_sync_tcpm_psy(struct power_supply *psy, void *data)
+{
+	struct smb_chip *chip = data;
+
+	if (!smb_is_tcpm_source_psy(psy))
+		return 0;
+
+	smb_apply_tcpm_contract(chip, psy);
+	return 0;
+}
+
 static int smb_psy_notifier(struct notifier_block *nb, unsigned long event,
 			    void *data)
 {
 	struct smb_chip *chip = container_of(nb, struct smb_chip, psy_nb);
 	struct power_supply *psy = data;
-	union power_supply_propval val;
-	u8 old = chip->vbus_allow;
-	u8 allow = USBIN_ADAPTER_ALLOW_OVERRIDE_NONE;
-	int rc;
 
-	if (psy->desc->type != POWER_SUPPLY_TYPE_USB ||
-	    strncmp(psy->desc->name, "tcpm-source-psy",
-		    sizeof("tcpm-source-psy") - 1))
+	if (!smb_is_tcpm_source_psy(psy))
 		return NOTIFY_OK;
 
-	rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
-	if (rc < 0)
-		return NOTIFY_OK;
-
-	if (val.intval) {
-		rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE,
-					       &val);
-		if (rc < 0)
-			return NOTIFY_OK;
-
-		switch (val.intval) {
-		case POWER_SUPPLY_USB_TYPE_PD:
-		case POWER_SUPPLY_USB_TYPE_PD_DRP:
-		case POWER_SUPPLY_USB_TYPE_PD_PPS:
-		case POWER_SUPPLY_USB_TYPE_PD_SPR_AVS:
-		case POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS:
-			rc = power_supply_get_property(psy,
-						       POWER_SUPPLY_PROP_VOLTAGE_NOW,
-						       &val);
-			if (rc < 0)
-				return NOTIFY_OK;
-
-			if (val.intval <= 5500000)
-				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_5V;
-			else if (val.intval <= 9500000)
-				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_9V;
-			else
-				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_12V;
-			break;
-		default:
-			break;
-		}
-	}
-
-	if (allow == old)
-		return NOTIFY_OK;
-
-	rc = regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_OVERRIDE,
-			  allow);
-	if (rc < 0) {
-		dev_warn(chip->dev,
-			 "could not set USBIN adapter allow override %#04x: %d\n",
-			 allow, rc);
-		return NOTIFY_OK;
-	}
-
-	chip->vbus_allow = allow;
-	dev_info(chip->dev, "USBIN adapter allow override %#04x -> %#04x (%s)\n",
-		 old, allow, psy->desc->name);
+	smb_apply_tcpm_contract(chip, psy);
 
 	return NOTIFY_OK;
 }
@@ -1523,6 +1632,19 @@ static int smb_probe(struct platform_device *pdev)
 			return dev_err_probe(chip->dev, rc,
 					     "could not read USB input state\n");
 		chip->initial_usb_suspend = reg & USBIN_SUSPEND_BIT;
+
+		rc = regmap_read(chip->regmap,
+				 chip->base + USBIN_ADAPTER_ALLOW_OVERRIDE, &reg);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "could not read USBIN adapter allow override\n");
+		chip->vbus_allow = reg;
+
+		rc = regmap_read(chip->regmap, chip->base + DCDC_FSW_SEL, &reg);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "could not read DCDC FSW select\n");
+		chip->fsw_sel = reg;
 	}
 
 	rc = regmap_read(chip->regmap,
@@ -1578,6 +1700,8 @@ static int smb_probe(struct platform_device *pdev)
 				     "failed to register power supply\n");
 
 	if (chip->gen == SMB5) {
+		mutex_init(&chip->vbus_lock);
+
 		chip->psy_nb.notifier_call = smb_psy_notifier;
 		rc = power_supply_reg_notifier(&chip->psy_nb);
 		if (rc)
@@ -1588,6 +1712,13 @@ static int smb_probe(struct platform_device *pdev)
 					      smb_unreg_psy_notifier, chip);
 		if (rc)
 			return rc;
+
+		/*
+		 * TCPM may already have an active contract when the charger
+		 * probes.  The notifier only covers later changes, so mirror
+		 * the current one once.
+		 */
+		power_supply_for_each_psy(chip, smb_sync_tcpm_psy);
 	}
 
 	rc = devm_delayed_work_autocancel(chip->dev,
