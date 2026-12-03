@@ -150,6 +150,12 @@ enum smb_generation {
 #define USBIN_CMD_IL					0x340
 #define USBIN_SUSPEND_BIT				BIT(0)
 
+#define USBIN_ADAPTER_ALLOW_OVERRIDE			0x344
+#define USBIN_ADAPTER_ALLOW_OVERRIDE_NONE		0x00
+#define USBIN_ADAPTER_ALLOW_OVERRIDE_5V			0x01
+#define USBIN_ADAPTER_ALLOW_OVERRIDE_9V			0x02
+#define USBIN_ADAPTER_ALLOW_OVERRIDE_12V		0x04
+
 #define TYPE_C_STATUS_1					0x30B
 #define UFP_TYPEC_MASK					GENMASK(7, 5)
 #define UFP_TYPEC_RDSTD_BIT				BIT(7)
@@ -423,6 +429,8 @@ struct smb_match_data;
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
+ * @psy_nb:		Notifier for TCPM source power supply changes
+ * @vbus_allow:		Last USBIN adapter allow override written
  */
 struct smb_chip {
 	struct device *dev;
@@ -446,6 +454,9 @@ struct smb_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+
+	struct notifier_block psy_nb;
+	u8 vbus_allow;
 };
 
 struct smb_match_data {
@@ -1374,6 +1385,88 @@ static void smb_restore_charge_state(void *data)
 	}
 }
 
+static void smb_unreg_psy_notifier(void *data)
+{
+	struct smb_chip *chip = data;
+
+	power_supply_unreg_notifier(&chip->psy_nb);
+}
+
+/*
+ * Without a PD contract override the SMB5 keeps its autonomous USBIN window,
+ * which is 5 V only and flags OV/PAUSE when the source raises VBUS to 9 V.
+ * The vendor driver follows the negotiated TCPM voltage with a one-hot write
+ * to USBIN_ADAPTER_ALLOW_OVERRIDE.  Keep that board requirement local until
+ * the upstream PD -> charger linkage exists.
+ */
+static int smb_psy_notifier(struct notifier_block *nb, unsigned long event,
+			    void *data)
+{
+	struct smb_chip *chip = container_of(nb, struct smb_chip, psy_nb);
+	struct power_supply *psy = data;
+	union power_supply_propval val;
+	u8 old = chip->vbus_allow;
+	u8 allow = USBIN_ADAPTER_ALLOW_OVERRIDE_NONE;
+	int rc;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_USB ||
+	    strncmp(psy->desc->name, "tcpm-source-psy",
+		    sizeof("tcpm-source-psy") - 1))
+		return NOTIFY_OK;
+
+	rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
+	if (rc < 0)
+		return NOTIFY_OK;
+
+	if (val.intval) {
+		rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE,
+					       &val);
+		if (rc < 0)
+			return NOTIFY_OK;
+
+		switch (val.intval) {
+		case POWER_SUPPLY_USB_TYPE_PD:
+		case POWER_SUPPLY_USB_TYPE_PD_DRP:
+		case POWER_SUPPLY_USB_TYPE_PD_PPS:
+		case POWER_SUPPLY_USB_TYPE_PD_SPR_AVS:
+		case POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS:
+			rc = power_supply_get_property(psy,
+						       POWER_SUPPLY_PROP_VOLTAGE_NOW,
+						       &val);
+			if (rc < 0)
+				return NOTIFY_OK;
+
+			if (val.intval <= 5500000)
+				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_5V;
+			else if (val.intval <= 9500000)
+				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_9V;
+			else
+				allow = USBIN_ADAPTER_ALLOW_OVERRIDE_12V;
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (allow == old)
+		return NOTIFY_OK;
+
+	rc = regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_OVERRIDE,
+			  allow);
+	if (rc < 0) {
+		dev_warn(chip->dev,
+			 "could not set USBIN adapter allow override %#04x: %d\n",
+			 allow, rc);
+		return NOTIFY_OK;
+	}
+
+	chip->vbus_allow = allow;
+	dev_info(chip->dev, "USBIN adapter allow override %#04x -> %#04x (%s)\n",
+		 old, allow, psy->desc->name);
+
+	return NOTIFY_OK;
+}
+
 static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -1483,6 +1576,19 @@ static int smb_probe(struct platform_device *pdev)
 	if (IS_ERR(chip->chg_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
 				     "failed to register power supply\n");
+
+	if (chip->gen == SMB5) {
+		chip->psy_nb.notifier_call = smb_psy_notifier;
+		rc = power_supply_reg_notifier(&chip->psy_nb);
+		if (rc)
+			return dev_err_probe(chip->dev, rc,
+					     "could not register power supply notifier\n");
+
+		rc = devm_add_action_or_reset(chip->dev,
+					      smb_unreg_psy_notifier, chip);
+		if (rc)
+			return rc;
+	}
 
 	rc = devm_delayed_work_autocancel(chip->dev,
 					  &chip->status_change_work,
