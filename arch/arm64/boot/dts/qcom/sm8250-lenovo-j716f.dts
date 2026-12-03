@@ -48,6 +48,12 @@
 		};
 	};
 
+	battery: battery {
+		compatible = "simple-battery";
+		voltage-max-design-microvolt = <4400000>;
+		constant-charge-current-max-microamp = <2000000>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -1648,6 +1654,11 @@
 			};
 		};
 	};
+};
+
+&pm8150b_charger {
+	status = "okay";
+	monitored-battery = <&battery>;
 };
 
 &pm8150b_vbus {
