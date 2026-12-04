@@ -1639,7 +1639,7 @@
 		altmodes {
 			displayport {
 				svid = /bits/ 16 <0xff01>;
-				vdo = <0x00001442>;
+				vdo = <0x00001446>;
 			};
 		};
 
@@ -1708,6 +1708,7 @@
 
 &mdss_dp_out {
 	remote-endpoint = <&usb_1_qmpphy_dp_in>;
+	link-frequencies = /bits/ 64 <8100000000>;
 };
 
 &usb_1_qmpphy_dp_in {
