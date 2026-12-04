@@ -1635,11 +1635,18 @@
 				       PDO_FIXED_USB_COMM |
 				       PDO_FIXED_DATA_SWAP)>;
 
-		/* DFP_D receptacle, 4-lane DP-only pin assignments C/E; HBR3 not advertised */
+		/*
+		 * DFP_D receptacle, pin assignment D only: 2-lane DP plus USB 2.0,
+		 * HBR2, no HBR3 claim.  The J716F FSA4480 disconnects USB2 D+/D- in
+		 * the DP-only C/E branch, and the digital AV adapter is a USB2-only
+		 * hub.  D keeps USB2 and SBU enabled, so 1080p60 DP and the adapter
+		 * hub (keyboard/mouse) coexist.  0x00001446 (C/E + HBR3) remains the
+		 * DP-only control and is not the board default.
+		 */
 		altmodes {
 			displayport {
 				svid = /bits/ 16 <0xff01>;
-				vdo = <0x00001442>;
+				vdo = <0x00000842>;
 			};
 		};
 
